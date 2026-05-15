@@ -1,0 +1,63 @@
+# Teamwork skill — task backend configuration.
+#
+# Pick which task management backend to use. The skill's instructions stay
+# backend-neutral; all task ops route through scripts/task_cli.py, which loads
+# the matching adapter based on this file.
+#
+# To switch backends, change `backend` and fill in the matching section.
+
+backend: local_json   # one of: local_json | github | ado
+
+# AI identity per backend. When the skill creates issues / comments without an
+# explicit author/assignee, the adapter falls back to this handle.
+
+local_json:
+  # Where to store the JSON DB and attachments (relative to skill dir).
+  data_dir: data
+  # Logical project namespace — lets one skill install serve multiple projects.
+  project_id: default
+  ai_user: ai
+
+github:
+  # owner/repo — required.
+  repo: ""
+  ai_user: ""
+  # Token comes from `gh auth token` at runtime. No PAT.
+
+ado:
+  organization: ""    # e.g. "mycompany" → https://dev.azure.com/mycompany
+  project: ""        # ADO project name
+  area_path: ""      # optional, defaults to project root
+  iteration_path: "" # optional, defaults to project root
+  # Default work item type for create() when caller doesn't pass one.
+  default_work_item_type: Task
+  ai_user: ""        # AAD email/UPN of the bot identity
+  # Token comes from `az account get-access-token` at runtime. No PAT.
+
+# Field-prefix conventions used to simulate non-native fields via tags/labels.
+# Adapters that lack native support fall back to these prefixes; adapters with
+# native support use the native field but still accept these tags on input.
+field_prefixes:
+  state: "state:"        # e.g. state:in_progress
+  priority: "priority:"  # e.g. priority:high
+  parent: "parent:"      # e.g. parent:42
+  blocks: "blocks:"      # e.g. blocks:43
+  blocked_by: "blocked-by:"
+
+# Normalized state vocabulary. Adapters map these onto their native states.
+# The simulated-state label is always written; native state (where supported)
+# follows the mapping below.
+states:
+  - todo
+  - in_progress
+  - blocked
+  - in_review
+  - done
+  - cancelled
+
+# Normalized priority vocabulary (low → critical).
+priorities:
+  - low
+  - medium
+  - high
+  - critical
