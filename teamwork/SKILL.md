@@ -10,9 +10,65 @@ You are the **orchestrator**. You drive a feature from idea to merge-ready PR in
 
 Each `/teamwork` session runs in its own terminal process (tmux window or separate terminal) with its own worktree. Tmux panes within a window are reserved for agent teams — use separate windows or terminal processes for parallel features.
 
+## Task Backend Abstraction
+
+All issue and task operations go through `scripts/task_cli.py` — a backend-agnostic CLI that adapts to whichever task management system is configured. The actual backend (local JSON file, GitHub Issues, Azure DevOps Work Items, …) is selected in `config.yml`. The skill itself stays backend-neutral.
+
+**You must never call `gh issue ...` or `az boards work-item ...` directly.** Always go through `task-cli`. This keeps the skill portable across GitHub, ADO, and local-JSON projects.
+
+**At session start, run `python scripts/task_cli.py capability`** to learn (a) which backend is active and (b) what it natively supports. The `backend` field in the response also tells you which platform-specific reference to load for PR / CI / merge operations:
+
+- `github` → read `references/github.md`
+- `ado`    → read `references/ado.md`
+- `local_json` → read `references/local_json.md` (PR layer collapses to local merges)
+
+Only load the one that matches. PR / CI / merge are deliberately *outside* the task-cli abstraction — those references contain the platform-specific commands.
+
+### CLI cheat sheet
+
+Invoke via: `python scripts/task_cli.py <subcommand> [...]` from the skill directory. All commands emit JSON to stdout; errors emit `{"error": "..."}` to stderr with a non-zero exit code. Pass `--pretty` for human-readable output.
+
+| Subcommand | Purpose |
+|------------|---------|
+| `capability` | Print what the current backend natively supports vs. simulates |
+| `whoami` | Print the AI identity used as default author/assignee |
+| `create --title ... [--description ...] [--state ...] [--priority ...] [--tag ...] [--assignee ...] [--link type:target] [--attach path]` | Create an issue |
+| `get <id> [--fields a,b,c]` | Fetch an issue (with optional projection) |
+| `update <id> [--set state=done] [--add-tag x] [--remove-tag y]` | Patch an issue |
+| `delete <id>` | Delete (or close, depending on backend) |
+| `query [--filter state=todo] [--filter tag:contains:ux] [--fields ...] [--sort -updated_at] [--limit N]` | List issues matching filters |
+| `comment-add <id> --body "..." [--attach path]` | Add a comment |
+| `comment-list <id>` | List comments |
+| `attach <id> --path file.png [--comment-id ...]` | Upload an attachment |
+| `link <id> --type parent --target <id> [--remove]` | Add/remove a relationship |
+
+Add `--dry-run` to any command to log mutations without executing them.
+
+### Data model
+
+Every issue has: `id`, `title`, `description`, `state`, `priority`, `tags`, `assignee`, `author`, `links` (parent / child / blocks / blocked-by), `attachments`, `comments`. The normalized state vocabulary is `todo | in_progress | blocked | in_review | done | cancelled`. Priority is `low | medium | high | critical`. Adapters map these onto native fields where supported, and onto prefixed labels/tags (`state:in_progress`, `priority:high`, etc.) where not. **You speak only in the normalized vocabulary — adapters handle the rest.**
+
+Description and comment bodies are markdown. Images and file attachments are supported on backends whose `capability.native_attachments` is true (local-json, ADO). On GitHub the adapter rejects file uploads — embed image URLs in the body instead.
+
+### Backend selection
+
+Whoever installs the skill picks a backend in `config.yml`:
+
+```yaml
+backend: local_json   # or "github" or "ado"
+```
+
+Then fills in the matching section (`local_json:` / `github:` / `ado:`). Authentication is automatic:
+
+- **GitHub** → `gh auth token` (run `gh auth login` once)
+- **ADO** → `az account get-access-token` (run `az login` once); the adapter refreshes the AAD token every ~hour
+- **local_json** → no auth
+
+There is no PAT path.
+
 ## Session Isolation
 
-Multiple `/teamwork` sessions can work on the same repo simultaneously without interfering, as long as they run in **separate tmux windows or terminal processes** (not panes — panes are used by agent teams). The **feature-slug** is the isolation key (analogous to Discord's channel ID in superboss).
+Multiple `/teamwork` sessions can work on the same repo simultaneously without interfering, as long as they run in **separate tmux windows or terminal processes** (not panes — panes are used by agent teams). The **feature-slug** is the isolation key.
 
 ### How Isolation Works
 
@@ -20,92 +76,42 @@ Multiple `/teamwork` sessions can work on the same repo simultaneously without i
 |-------|-------------------|
 | **Git** | Each session gets its own worktree (`EnterWorktree` with unique feature-slug) → separate branch, separate working directory. Commits and pushes never collide. |
 | **PRD** | Each feature writes to `docs/prd/<feature-slug>.md` — unique path per feature. |
-| **Issues/PRs** | Each feature creates its own issue and PR — no shared state. |
-| **Tracking** | `.teamwork/<feature-slug>/` — each feature gets its own directory (not a shared JSON file). |
+| **Issues** | Each feature creates its own parent issue (via `task-cli create`) and its own PR — no shared state. |
 | **Reviews** | `.teamwork/<feature-slug>/reviews/round-N.md` — scoped to the feature. |
 
 ### Avoiding Conflicts
 
 - **Never share a feature-slug across sessions.** Each session = unique feature-slug = unique worktree.
 - **PRDs are committed on the feature branch**, not on main — so parallel PRD commits don't conflict.
-- **`.teamwork/` uses per-feature directories**, not a single shared JSON file — no concurrent write risk.
 - If the user asks to resume an in-progress feature, it should be in the **same session** that started it (same worktree context).
 
-### Feature-Slug as Session ID
-
-The feature-slug serves the same purpose as Discord's channel ID in superboss/supercrew:
-- It's chosen at Step 1 during brainstorming (derived from the feature description)
-- It must be unique within the repo — check for collisions before creating
-- All artifacts (PRD, branch, worktree, tracking, reviews) are namespaced under it
-
-## Step 0 — Detect Platform & Parse Input
-
-### 0.1 Platform Detection
-
-```bash
-git remote get-url origin 2>/dev/null
-```
-
-| Remote URL contains | Platform | Mode |
-|---------------------|----------|------|
-| `github.com` | GitHub | Use `gh` CLI for issues, PRs, CI, and reviews |
-| Anything else (ADO, GitLab, etc.) or no remote | Non-GitHub | **Local mode** — `.teamwork/` folder for tracking |
-
-**Local mode** setup — create `.teamwork/` at repo root (add to `.gitignore`):
-
-```
-.teamwork/
-└── <feature-slug>/
-    ├── status.json      # this feature's tracking
-    └── reviews/
-        ├── round-1.md
-        └── round-2.md
-```
-
-Each feature gets its own directory — no shared state across sessions.
-
-`status.json` (per-feature):
-```json
-{
-  "feature_slug": "<feature-slug>",
-  "status": "Backlog|Ready|In progress|In review|Done",
-  "prd": "docs/prd/<feature-slug>.md",
-  "branch": "<feature-slug>",
-  "review_round": 0,
-  "created_at": "<ISO timestamp>",
-  "updated_at": "<ISO timestamp>"
-}
-```
-
-### 0.2 Parse Input
+## Step 0 — Parse Input
 
 | Input | Action |
 |-------|--------|
 | Feature description (text) | Start from Step 1 |
-| Issue number (`#12`, `12`) or feature slug | Resume — find status and jump to the right step |
+| Issue id (e.g. `42`, `#42`) or feature slug | Resume — `task-cli get <id>` and jump to the right step based on state |
 | Blank | Ask the user what they want to build |
 
-**Collision check:** Before creating a new feature-slug, verify no existing worktree or `.teamwork/<slug>/` directory uses the same name. If collision detected, append a short suffix (e.g., `-v2`).
+**Collision check:** Before creating a new feature-slug, verify no existing worktree uses the same name. If collision detected, append a short suffix (e.g., `-v2`).
 
 ## Issue Lifecycle
 
-All issues (parent features and subtasks) follow the same 5-status lifecycle:
+All issues (parent features and subtasks) follow the same lifecycle, expressed in the normalized state vocabulary:
 
-| Status | Meaning | Who moves here |
-|--------|---------|----------------|
-| **Backlog** | Proposed work — created by agent, awaiting human approval | Agent creates issue → lands here |
-| **Ready** | Approved for development | **Human only** — agent NEVER self-approves |
-| **In Progress** | Agent is actively working on it | Agent moves when starting work |
-| **In Review** | PR open, awaiting review | Agent moves when PR is ready |
-| **Done** | PR merged, work complete | Agent moves on merge |
+| State | Meaning | Who moves here |
+|-------|---------|----------------|
+| `todo` (a.k.a. "Backlog") | Proposed work — created by agent, awaiting human approval | Agent creates issue → lands here |
+| `in_progress` after explicit human "Ready" promotion | Approved and being worked on | **Human approves**, agent then starts and sets `in_progress` |
+| `blocked` | Work paused awaiting an external dependency | Agent sets when blocker found |
+| `in_review` | PR open, awaiting review | Agent sets when PR is ready |
+| `done` | PR merged, work complete | Agent sets on merge |
 
-**Critical rule: Agents only pick work from Ready.** Never scan Backlog for work. The human gates what gets built by promoting items from Backlog → Ready. This is the same workflow as superboss on Discord.
+**Critical rule: Agents only start work after the human approves an item.** A new issue is created in `todo` and must be explicitly approved by the human (verbally, in chat) before the agent moves it to `in_progress` and starts implementing. The agent never self-approves.
 
-**GitHub mode:** Use a GitHub Project board with these 5 columns. Move items via `gh project item-edit`.
+(If your backend has a native concept of a "Ready" column — e.g. a GitHub Project board — you can mirror that workflow with an extra tag like `tag:ready` or by promoting via the project board UI. The agent reads `task-cli query --filter tag=ready` to find approved work.)
 
-**Local mode:** Track status in `.teamwork/<feature-slug>/status.json` (parent) and `subtasks.json` (subtasks) using the same 5 statuses.
-
-**After creating issues, notify the user** that items are in Backlog and need approval to proceed. Wait for the user to confirm which items should move to Ready before starting any implementation.
+**After creating issues, notify the user** that items are awaiting approval. Wait for the user to confirm before starting any implementation.
 
 ## Step 1 — Requirements & Design (DDD)
 
@@ -169,26 +175,9 @@ Break the approved PRD into subtasks. Each subtask must be:
 - **Completable in one focused run** — if you can't estimate it fitting in one run, split further
 - **Sized** — S (< 200 LOC), M (200-500 LOC), L (500+ LOC, consider splitting)
 - **Defined** — what files it touches, what the deliverable is
-- **Dependency-mapped** — mark which subtasks depend on others, which are independent
-
-Example:
-```
-1. Router interface + round-robin strategy (S) [independent]
-   - New: router.py, strategies/round_robin.py
-   - Tests: test_router.py
-
-2. Fallback chains + circuit breaker (M) [depends on 1]
-   - New: strategies/fallback.py, circuit_breaker.py
-   - Tests: test_fallback.py
-
-3. Config schema + validation (S) [independent]
-   - New: config/schema.py, config/validator.py
-   - Tests: test_config.py
-```
+- **Dependency-mapped** — record dependencies via `task-cli link --type blocked_by --target <id>`
 
 ### 1.5 Choose Execution Mode
-
-Based on the task breakdown, choose how to execute:
 
 | Condition | Mode | How |
 |-----------|------|-----|
@@ -197,114 +186,72 @@ Based on the task breakdown, choose how to execute:
 
 **The user can override this decision.** Always present your recommendation and let the user confirm.
 
-### 1.6 Create Issues / Register Feature
+### 1.6 Create Issues
 
-#### Parent Issue
-
-Commit the PRD:
+Commit the PRD first:
 
 ```bash
 git add docs/prd/<feature-slug>.md
 git commit -m "docs: add PRD for <feature-slug>"
 ```
 
-**GitHub mode:**
+**Parent issue** — create one issue from the PRD:
+
 ```bash
-gh issue create --title "<title>" --body "$(cat docs/prd/<feature-slug>.md)"
+python scripts/task_cli.py create \
+  --title "<feature title>" \
+  --description "$(cat docs/prd/<feature-slug>.md)" \
+  --tag feature \
+  --tag "slug:<feature-slug>"
 ```
-Add the issue to the GitHub Project — it lands in **Backlog** by default. Record the parent issue number.
 
-**Local mode:** Register in `.teamwork/<feature-slug>/status.json` with status `Backlog`.
+Record the returned `id` — this is the parent issue id.
 
-#### Subtask Issues
+**Subtask issues** — one per subtask from the breakdown:
 
-Create a tracked issue for **every subtask** from the breakdown (both solo and parallel modes):
-
-**GitHub mode:**
-
-For each subtask:
 ```bash
-gh issue create --title "<parent-title>: <subtask-title>" \
-  --body "$(cat <<'EOF'
-Parent: #<parent_issue_number>
-
-## Scope
-<subtask spec — files, deliverables, acceptance criteria>
-
-## Size: S|M|L
-EOF
-)"
+python scripts/task_cli.py create \
+  --title "<parent-title>: <subtask-title>" \
+  --description "<subtask spec — files, deliverables, acceptance criteria>" \
+  --tag "size:S" \
+  --link "parent:<parent_issue_id>"
 ```
 
-Then add a checklist to the parent issue body linking all subtasks:
+For each subtask that depends on another, add the dependency:
+
 ```bash
-gh issue edit <parent_issue_number> --body "$(cat <<'EOF'
-<original PRD content>
-
-## Subtasks
-- [ ] #<subtask_1> — <title>
-- [ ] #<subtask_2> — <title>
-- [ ] #<subtask_3> — <title>
-EOF
-)"
+python scripts/task_cli.py link <subtask_id> --type blocked_by --target <other_subtask_id>
 ```
-
-As each subtask completes, update the parent checklist:
-```bash
-# Close the subtask issue
-gh issue close <subtask_number>
-# The checkbox in the parent body auto-tracks via issue state
-```
-
-**Local mode:**
-
-Create `.teamwork/<feature-slug>/subtasks.json`:
-```json
-[
-  {
-    "id": 1,
-    "title": "<subtask title>",
-    "status": "Backlog",
-    "size": "S|M|L",
-    "spec": "<subtask spec>",
-    "depends_on": [],
-    "branch": null
-  }
-]
-```
-
-Update this file as subtasks progress through the lifecycle (Backlog → Ready → In Progress → In Review → Done).
 
 #### Wait for Human Approval
 
 After creating all issues (parent + subtasks), **notify the user** with a summary:
 
 ```
-Created parent issue #N and M subtask issues — all in Backlog.
-Please review and move the items you'd like me to work on to Ready.
+Created parent issue <parent_id> and N subtask issues — all in `todo`.
+Please review and confirm which items I should start working on.
 ```
 
-**Do NOT start implementation until the user promotes items to Ready** (or explicitly tells you to proceed). This is the human gate — it ensures the user controls what gets built and in what order.
-
-In practice, for a single `/teamwork` session, the user will often approve all subtasks at once. But the gate must exist.
+**Do NOT start implementation until the user explicitly approves.** Once approved, move items to `in_progress` only when you actually start them.
 
 ## Step 2 — Implementation
 
-### 2.0 Pick from Ready
+### 2.0 Pick approved work
 
-Before starting any implementation, check which items are in **Ready** status:
+Query for approved items (your project may signal approval via a `ready` tag, or the user may just tell you which ids to work on):
 
-**GitHub mode:** Scan the project board for Ready items.
-**Local mode:** Check `subtasks.json` for items with `"status": "Ready"`.
+```bash
+python scripts/task_cli.py query --filter tag=ready --fields id,title,state
+```
 
-Only work on Ready items. If no items are Ready, wait for the user to promote them.
+Only work on items the user has approved. If nothing is approved, wait.
 
 ### 2.1 Execution Mode Branch
 
 Based on the mode chosen in Step 1.5:
 
-- **Solo mode** → proceed to Step 2A
-- **Parallel mode** → proceed to Step 2B
+- **Solo mode** → Step 2A
+- **Parallel mode** → Step 2B
 
 ---
 
@@ -314,21 +261,23 @@ For small/sequential features. The orchestrator does everything in one worktree.
 
 #### 2A.1 Enter Worktree
 
-Use the `EnterWorktree` tool with `name: "<feature-slug>"`. All work happens in this worktree.
+Use `EnterWorktree` with `name: "<feature-slug>"`. Update status:
 
-Update status to **In progress**.
+```bash
+python scripts/task_cli.py update <parent_id> --set state=in_progress
+```
 
 #### 2A.2 Implement
 
-Work through Ready subtasks sequentially:
+Work through approved subtasks sequentially:
 
-1. Move subtask to **In Progress** (GitHub Project or `subtasks.json`)
+1. `task-cli update <subtask_id> --set state=in_progress`
 2. Read the PRD for context
 3. Implement the subtask
 4. Run tests, linting, type checking (check CLAUDE.md for commands)
-5. Commit with conventional style: `feat(<scope>): <description> (#<subtask_issue>)`
-6. Move subtask to **Done**: `gh issue close <subtask_number>` (GitHub mode) or update `subtasks.json` (local mode)
-7. Move to next Ready subtask
+5. Commit with conventional style: `feat(<scope>): <description> (#<subtask_id>)`
+6. `task-cli update <subtask_id> --set state=done`
+7. Move to next subtask
 
 #### 2A.3 Self-Simplification Pass
 
@@ -339,7 +288,7 @@ Before creating the PR, review every file you changed:
 - Any AI-typical over-engineering? (unnecessary wrappers, premature abstractions, gold-plating)
 - Three similar lines is better than a premature abstraction.
 
-Fix anything you find, commit as `refactor: simplify <description>`.
+Fix anything you find; commit as `refactor: simplify <description>`.
 
 #### 2A.4 Pre-Commit Checklist
 
@@ -352,49 +301,32 @@ Before pushing, verify:
 
 #### 2A.5 Open PR
 
-**GitHub mode:**
+Push the branch and open the PR using the commands in
+`references/<backend>.md` ("Open the PR"). Then:
 
 ```bash
-git push -u origin <feature-slug>
-gh pr create --title "<title>" --body "$(cat <<'EOF'
-## Summary
-<bullet points>
-
-Closes #<issue_number>
-
-## Test Plan
-<how to verify>
-
-## PRD
-See [docs/prd/<feature-slug>.md](docs/prd/<feature-slug>.md)
-EOF
-)"
+python scripts/task_cli.py update <parent_id> --set state=in_review
+python scripts/task_cli.py comment-add <parent_id> --body "PR opened: <PR URL>"
 ```
 
-**Local mode:**
-```bash
-git push -u origin <feature-slug>
-```
-Update `.teamwork/<feature-slug>/status.json` to **In review**.
-
-Then proceed to **Step 3** (CI monitoring).
+Proceed to **Step 3** (CI monitoring).
 
 ---
 
 ### Step 2B — Parallel Implementation
 
-For large features with independent subtasks. The orchestrator manages, dev agents implement.
+For large features with independent subtasks.
 
 #### 2B.1 Setup
 
-1. Use `TaskCreate` to create a task for each subtask from the breakdown. Include the subtask spec, files to touch, and acceptance criteria in the description.
-2. Set up dependencies with `TaskUpdate` (`addBlockedBy`) for subtasks that depend on others.
+1. Use `TaskCreate` to create a local tracking task for each subtask (this is the in-session task list, not the backend issue).
+2. Set up dependencies with `TaskUpdate` (`addBlockedBy`).
 3. Enter a worktree for the main feature branch: `EnterWorktree` with `name: "<feature-slug>"`.
-4. Update status to **In progress**.
+4. `task-cli update <parent_id> --set state=in_progress`
 
 #### 2B.2 Dispatch Dev Agents
 
-Spawn dev agents using the `Agent` tool with `isolation: "worktree"`. Each agent gets its own isolated worktree — no conflicts between agents.
+Spawn dev agents using the `Agent` tool with `isolation: "worktree"`. Each agent gets its own isolated worktree.
 
 **Dispatch rules:**
 - Launch all independent (unblocked) subtasks in parallel in a **single message**
@@ -406,7 +338,7 @@ Spawn dev agents using the `Agent` tool with `isolation: "worktree"`. Each agent
 You are a dev agent implementing one subtask of a larger feature.
 
 ## Your Subtask
-{subtask spec from task breakdown}
+{subtask spec — fetched via `python scripts/task_cli.py get <subtask_id>`}
 
 ## Overall Feature Context
 {PRD content}
@@ -431,17 +363,15 @@ You are a dev agent implementing one subtask of a larger feature.
 
 As agents complete:
 
-1. Update tasks via `TaskUpdate` to `completed`
-2. Close the corresponding subtask issue: `gh issue close <subtask_number>` (GitHub mode) or update `subtasks.json` (local mode)
+1. `task-cli update <subtask_id> --set state=done`
+2. Update local `TaskList` items to `completed`
 3. Review each agent's output — check what was committed, whether tests pass
 4. Dispatch the next wave of unblocked subtasks
-5. If an agent fails or hits a blocker, reassess and either retry or reassign
-
-Use `TaskList` to monitor overall progress.
+5. If an agent fails or hits a blocker: `task-cli update <subtask_id> --set state=blocked`, then reassess
 
 #### 2B.4 Integrate
 
-Once all subtasks are complete, in the main worktree (`<feature-slug>`):
+Once all subtasks are complete, in the main worktree:
 
 1. Merge each agent's worktree branch:
    ```bash
@@ -454,23 +384,26 @@ Once all subtasks are complete, in the main worktree (`<feature-slug>`):
 
 #### 2B.5 Open PR
 
-Same as Step 2A.5. Then proceed to **Step 3** (CI monitoring).
+Same as Step 2A.5.
 
-## Step 3 — CI Monitoring (GitHub mode)
+## Step 3 — CI Monitoring
 
-After PR creation, monitor CI:
-
-```bash
-gh pr checks <pr_number> --watch
-```
+After PR creation, monitor CI using the command in `references/<backend>.md`
+("CI" section).
 
 If CI fails:
-1. Read the failure logs: `gh pr checks <pr_number> --json name,state,description`
+1. Read the failure logs (see the reference for the platform-specific command)
 2. Fix the issue in the worktree
 3. Commit and push
 4. Re-monitor
 
 Max 3 CI fix attempts. After 3 failures, escalate to the user with the error details.
+
+Record CI failures as comments on the parent issue:
+
+```bash
+python scripts/task_cli.py comment-add <parent_id> --body "CI failure round N: <summary>"
+```
 
 ## Step 4 — Multi-Perspective Code Review
 
@@ -478,17 +411,9 @@ Spawn review agents **in parallel** using the Agent tool. Each agent reviews the
 
 ### 4.1 Prepare Review Context
 
-Collect the review material:
-
-```bash
-# GitHub mode
-gh pr diff <pr_number>
-
-# Local mode
-git diff main...<feature-slug>
-```
-
-Read the PRD from `docs/prd/<feature-slug>.md`.
+Collect the diff using the command from your backend's reference file
+(`references/<backend>.md` → "Diff for review"). Read the PRD from
+`docs/prd/<feature-slug>.md`.
 
 ### 4.2 Spawn Review Agents
 
@@ -527,28 +452,30 @@ Collect all agent findings and synthesize:
 
 ### 4.4 Post Review
 
-**GitHub mode:** Post the synthesized review as a PR review:
+Save the synthesized review to `.teamwork/<feature-slug>/reviews/round-N.md`,
+post it to the PR using your backend's reference ("Posting review synthesis"),
+and mirror it onto the parent issue:
 
 ```bash
-jq -n '{
-  body: "<synthesized review>",
-  event: "REQUEST_CHANGES|APPROVE"
-}' | gh api repos/{owner}/{repo}/pulls/<pr_number>/reviews --method POST --input -
+python scripts/task_cli.py comment-add <parent_id> --body-file .teamwork/<feature-slug>/reviews/round-N.md
 ```
-
-**Local mode:** Write to `.teamwork/<feature-slug>/reviews/round-N.md`.
 
 ## Step 5 — Review-Fix Loop (Max 3 Rounds)
 
-If the review verdict is `REQUEST_CHANGES`:
+If the review verdict is `REQUEST_CHANGES`, **or** if human reviewers have
+posted PR comments on the PR:
 
-1. Fix all findings in the worktree, starting with simplicity and critical items
-2. Commit: `fix: address review round N feedback`
-3. Push to the PR branch
-4. Wait for CI to pass (Step 3)
-5. Re-run the multi-perspective review (Step 4)
+1. Pull all unresolved review threads via your backend's reference
+   ("Read & resolve review comments" / "Read & resolve review threads").
+2. Fix each finding in the worktree, starting with simplicity and critical items.
+3. Commit: `fix: address review round N feedback`
+4. Push to the PR branch.
+5. Reply to each thread (optional) and mark it resolved per the reference.
+6. Wait for CI to pass (Step 3).
+7. Re-run the multi-perspective review (Step 4) only if there are still
+   unresolved threads or the prior verdict was `REQUEST_CHANGES`.
 
-**Round 3 rule:** If still not approved after round 3, produce a summary of all remaining issues and escalate to the user for a decision. Do NOT continue beyond round 3.
+**Round 3 rule:** If still not approved after round 3, produce a summary of all remaining issues and escalate to the user. Do NOT continue beyond round 3.
 
 Each review must state: `Review round N/3`.
 
@@ -556,68 +483,61 @@ Each review must state: `Review round N/3`.
 
 When the review passes:
 
-1. Post the `APPROVE` review (GitHub mode) or write the final review file (local mode)
-
 ### 6.1 Detect Merge Policy
 
-**GitHub mode:** Check if the repo requires human review for merging:
-
-```bash
-gh api repos/{owner}/{repo}/branches/main/protection --jq '.required_pull_request_reviews.required_approving_review_count // 0'
-```
+Check the required-reviewer count using your backend's reference
+(`references/<backend>.md` → "Branch protection" / "Branch policies"). Result:
 
 | Result | Merge policy |
 |--------|-------------|
-| `0` or API returns 404 (no protection) | **Auto-merge** — orchestrator can merge directly |
-| `≥ 1` | **Human review required** — notify user to review and merge |
+| `0` / no protection | **Auto-merge** — orchestrator merges (or sets auto-complete) per the reference |
+| `≥ 1` | **Human review required** — notify user |
 
-**Local mode:** Always treat as human-merge (no way to detect protection rules).
+### 6.2a Auto-Merge
 
-### 6.2a Auto-Merge (no human review required)
-
-The orchestrator merges the PR and completes the lifecycle:
+Merge (or set auto-complete) via your backend's reference ("Auto-merge" /
+"Auto-complete"), then:
 
 ```bash
-gh pr merge <pr_number> --squash --delete-branch
+python scripts/task_cli.py update <parent_id> --set state=done
+# and for each subtask:
+python scripts/task_cli.py update <subtask_id> --set state=done
 ```
 
-Move all related issues to **Done**. Proceed to Step 7 (cleanup).
+Proceed to Step 7 (cleanup).
 
 ### 6.2b Human Review Required
 
 Notify the user:
 
 ```
-PR #N has passed all automated reviews (3 rounds) and CI is green.
+PR has passed all automated reviews (3 rounds) and CI is green.
 This repo requires human review — please review and merge when ready.
 ```
 
-Wait for the user to merge. Detect merge via polling or user confirmation:
-
-```bash
-gh pr view <pr_number> --json state --jq '.state'
-```
-
-Once merged, move all related issues to **Done**. Proceed to Step 7 (cleanup).
+Wait for the user to merge. Poll merge status via your backend's reference
+("Detect merge from external action"). Once merged, mark issues `done` and
+proceed to cleanup.
 
 ## Step 7 — Cleanup
 
-After the PR is merged (auto-merged in 6.2a, or detected/confirmed in 6.2b):
+After the PR is merged:
 
-1. Update status to **Done**
+1. Mark all related issues `done` via `task-cli update`
 2. Use `ExitWorktree` with `action: "remove"` to clean up
 3. Report completion
 
 ## Rules
 
+- **Use `task-cli` for all issue/task operations.** Never call `gh issue`, `az boards`, or other backend-specific tools for issue CRUD — the abstraction breaks down the moment you do.
 - **Merge policy is repo-dependent.** If the repo has no required reviewers, the orchestrator auto-merges after passing review and CI. If the repo requires human review, notify the user and wait.
 - **Never commit to main.** All work goes through worktree + PR.
-- **Never pick from Backlog.** Only work on items the human has moved to Ready. Agent creates issues in Backlog, human promotes to Ready.
+- **Never start work without explicit human approval** of the created issues. Agent creates in `todo`, human approves, agent moves to `in_progress`.
 - **Design before code.** No implementation without an approved PRD.
 - **Simplicity is mandatory.** Simplicity reviewer has veto power. AI-generated code trends toward over-engineering — actively fight this.
 - **Max 3 review rounds.** Escalate to human after round 3.
 - **Max 3 CI fix attempts.** Escalate to human after 3 failures.
-- **User approval gates:** Requirements approved → PRD approved → issues in Backlog → human promotes to Ready → implementation starts.
-- **Handle failures gracefully.** If any `gh` command fails, report the error to the user instead of proceeding blindly.
-- **One session, one task.** Each `/teamwork` session handles one feature in one worktree. Parallel features = separate tmux windows or terminal processes (not panes — those are used by agent teams).
-- **Notify proactively.** When you create issues, change status, or complete work — tell the user. Don't make them discover state changes by checking the board.
+- **User approval gates:** Requirements approved → PRD approved → issues created in `todo` → human approves → implementation starts.
+- **Handle failures gracefully.** If any command fails, report the error to the user instead of proceeding blindly. `task-cli` failures come as `{"error": "..."}` JSON on stderr with a non-zero exit code.
+- **One session, one task.** Each `/teamwork` session handles one feature in one worktree. Parallel features = separate tmux windows or terminal processes.
+- **Notify proactively.** When you create issues, change status, or complete work — tell the user.
